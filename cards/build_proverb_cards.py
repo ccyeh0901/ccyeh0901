@@ -19,7 +19,6 @@ from itertools import combinations
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt
@@ -964,14 +963,22 @@ def save_page(page, path):
     page.save(path, "PNG", optimize=True)
 
 
-def add_floating_page(doc, image_path, page_break):
+def _local_name(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def add_floating_page(doc, image_path, page_break, picture_id):
+    """One full-page picture. Child order matches the WordprocessingML schema.
+
+    Word refuses to open a file when wp:anchor puts docPr before wrapNone,
+    or when several paragraphs each contain two w:spacing elements.
+    """
     paragraph = doc.add_paragraph()
-    paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    paragraph.paragraph_format.space_before = Pt(0)
-    paragraph.paragraph_format.space_after = Pt(0)
-    if page_break:
-        paragraph.paragraph_format.page_break_before = True
     p_pr = paragraph._p.get_or_add_pPr()
+    for child in list(p_pr):
+        p_pr.remove(child)
+    if page_break:
+        p_pr.append(OxmlElement("w:pageBreakBefore"))
     spacing = OxmlElement("w:spacing")
     spacing.set(qn("w:before"), "0")
     spacing.set(qn("w:after"), "0")
@@ -985,44 +992,65 @@ def add_floating_page(doc, image_path, page_break):
 
     drawing = run._r.find(qn("w:drawing"))
     inline = drawing.find(qn("wp:inline"))
+    parts = {_local_name(child.tag): child for child in list(inline)}
+    for child in list(inline):
+        inline.remove(child)
+
     anchor = OxmlElement("wp:anchor")
     for key, value in {
-        "behindDoc": "1",
-        "locked": "0",
-        "layoutInCell": "1",
-        "allowOverlap": "1",
-        "relativeHeight": "0",
-        "simplePos": "0",
         "distT": "0",
         "distB": "0",
         "distL": "0",
         "distR": "0",
+        "simplePos": "0",
+        "relativeHeight": str(251658240 + picture_id),
+        "behindDoc": "0",
+        "locked": "0",
+        "layoutInCell": "1",
+        "allowOverlap": "1",
     }.items():
         anchor.set(key, value)
+
     simple = OxmlElement("wp:simplePos")
     simple.set("x", "0")
     simple.set("y", "0")
     anchor.append(simple)
+
     pos_h = OxmlElement("wp:positionH")
     pos_h.set("relativeFrom", "page")
     off_h = OxmlElement("wp:posOffset")
     off_h.text = "0"
     pos_h.append(off_h)
     anchor.append(pos_h)
+
     pos_v = OxmlElement("wp:positionV")
     pos_v.set("relativeFrom", "page")
     off_v = OxmlElement("wp:posOffset")
     off_v.text = "0"
     pos_v.append(off_v)
     anchor.append(pos_v)
-    children = list(inline)
-    for child in children:
-        inline.remove(child)
-    anchor.append(children[0])
-    anchor.append(children[1])
+
+    anchor.append(parts["extent"])
+    effect = parts.get("effectExtent")
+    if effect is None:
+        effect = OxmlElement("wp:effectExtent")
+        for edge in ("l", "t", "r", "b"):
+            effect.set(edge, "0")
+    anchor.append(effect)
     anchor.append(OxmlElement("wp:wrapNone"))
-    for child in children[2:]:
-        anchor.append(child)
+
+    doc_pr = parts["docPr"]
+    doc_pr.set("id", str(picture_id))
+    doc_pr.set("name", f"頁{picture_id}")
+    anchor.append(doc_pr)
+    if "cNvGraphicFramePr" in parts:
+        anchor.append(parts["cNvGraphicFramePr"])
+    graphic = parts["graphic"]
+    anchor.append(graphic)
+    for node in graphic.iter():
+        if _local_name(node.tag) == "cNvPr":
+            node.set("id", str(picture_id))
+            node.set("name", f"page-{picture_id:02d}.png")
     drawing.replace(inline, anchor)
 
 
@@ -1038,13 +1066,55 @@ def build_docx(page_paths):
     section.header_distance = Mm(0)
     section.footer_distance = Mm(0)
     for index, path in enumerate(page_paths):
-        add_floating_page(doc, path, page_break=index > 0)
+        add_floating_page(doc, path, page_break=index > 0, picture_id=index + 1)
     core = doc.core_properties
     core.title = "箴言牌"
     core.subject = "五十二張基督信仰箴言卡，記憶配對與色塊接龍"
     core.category = "卡牌"
     os.makedirs(os.path.dirname(DOCX_PATH), exist_ok=True)
     doc.save(DOCX_PATH)
+    validate_docx(DOCX_PATH)
+
+
+def validate_docx(path):
+    """Reject the package if Word would treat the drawing markup as corrupt."""
+    import zipfile
+    from lxml import etree
+
+    with zipfile.ZipFile(path) as package:
+        broken = package.testzip()
+        if broken:
+            raise RuntimeError(f"壓縮損毀：{broken}")
+        xml = package.read("word/document.xml")
+    root = etree.fromstring(xml)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+          "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"}
+    anchors = root.findall(".//wp:anchor", ns)
+    if len(anchors) != 14:
+        raise RuntimeError(f"應有 14 張整頁圖，實際 {len(anchors)}")
+    expected = [
+        "simplePos",
+        "positionH",
+        "positionV",
+        "extent",
+        "effectExtent",
+        "wrapNone",
+        "docPr",
+        "cNvGraphicFramePr",
+        "graphic",
+    ]
+    ids = []
+    for anchor in anchors:
+        names = [_local_name(child.tag) for child in anchor]
+        if names != expected:
+            raise RuntimeError(f"圖片標記順序不對：{names}")
+        ids.append(anchor.find("wp:docPr", ns).get("id"))
+    if ids != [str(i) for i in range(1, 15)]:
+        raise RuntimeError(f"圖片編號不連續：{ids}")
+    for paragraph in root.findall(".//w:p", ns):
+        spacings = paragraph.findall("./w:pPr/w:spacing", ns)
+        if len(spacings) > 1:
+            raise RuntimeError("段落有重複的 spacing，Word 會判定檔案損毀")
 
 
 def main():
